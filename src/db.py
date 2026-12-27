@@ -4,7 +4,7 @@ Warstwa bazy danych Neo4j.
     read_neo4j_tables(driver)  - czyta graf z bazy jako te same tabele co CSV
                                  (dzięki temu reszta programu działa bez zmian)
     Neo4jLibrary               - biblioteka, która każdą operację od razu zapisuje w bazie
-    open_library()             - otwiera bibliotekę: Neo4j, a jak się nie da -> tryb awaryjny CSV
+    open_library()             - łączy się z bazą i zwraca gotową bibliotekę
 
 Podział pracy:
     Neo4j      - przechowuje dane (źródło prawdy), zapytania Cypher (np. "znajomi polecają")
@@ -15,7 +15,7 @@ from datetime import date
 import pandas as pd
 from neo4j import GraphDatabase, Result
 
-from config import NEO4J_DATABASE, NEO4J_PASSWORD, NEO4J_URI, NEO4J_USER, USE_NEO4J
+from config import NEO4J_DATABASE, NEO4J_PASSWORD, NEO4J_URI, NEO4J_USER
 from graph_builder import EMPTY_RESERVATIONS, build_graph
 from library import Library
 from recommender import LIKE as LIKE_THRESHOLD
@@ -136,17 +136,19 @@ class Neo4jLibrary(Library):
                 for r in recs]
 
 
+class DatabaseUnavailable(Exception):
+    """Nie da się połączyć z Neo4j albo baza jest pusta."""
+
+
 def open_library():
-    """Zwraca (biblioteka, ostrzeżenie albo None)."""
-    if not USE_NEO4J:
-        return Library(), None
+    """Neo4j to jedyne źródło danych aplikacji - bez bazy aplikacja nie startuje."""
     try:
         driver = connect()
-        n = driver.execute_query("MATCH (u:User) RETURN count(u) AS n",
-                                 database_=NEO4J_DATABASE).records[0]["n"]
-        if n == 0:
-            return Library(), "Baza Neo4j jest pusta - uruchom src/neo4j_import.py. Tryb awaryjny: pliki CSV."
-        return Neo4jLibrary(driver), None
     except Exception as e:
-        return Library(), (f"Brak połączenia z Neo4j ({type(e).__name__}). "
-                           "Uruchom instancję w Neo4j Desktop. Tryb awaryjny: pliki CSV.")
+        raise DatabaseUnavailable(
+            f"Nie mogę połączyć się z Neo4j pod adresem {NEO4J_URI} ({type(e).__name__}). "
+            "Uruchom instancję w Neo4j Desktop (status RUNNING) i sprawdź hasło w src/config.py.") from e
+    n = driver.execute_query("MATCH (u:User) RETURN count(u) AS n", database_=NEO4J_DATABASE).records[0]["n"]
+    if n == 0:
+        raise DatabaseUnavailable("Baza Neo4j jest pusta. Wgraj dane poleceniem: python src/neo4j_import.py")
+    return Neo4jLibrary(driver)

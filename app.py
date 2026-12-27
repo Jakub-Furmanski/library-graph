@@ -1,5 +1,6 @@
 """
-Krok 5: aplikacja webowa.
+Aplikacja webowa: Biblioteka grafowa.
+Wymaga działającej bazy Neo4j (instancja RUNNING w Neo4j Desktop).
 
 Uruchomienie:  streamlit run app.py
 """
@@ -10,7 +11,9 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
-from db import FRIENDS_QUERY, open_library                      # noqa: E402
+import analysis as an                                          # noqa: E402
+from db import FRIENDS_QUERY, DatabaseUnavailable, open_library  # noqa: E402
+from evaluate import EVAL_FILE, evaluate                       # noqa: E402
 from library import LibraryError                               # noqa: E402
 from recommender import (STRATEGIES, hybrid, liked_books, neighbors_of_type,  # noqa: E402
                          popular, top)
@@ -24,19 +27,24 @@ STRATEGY_NAMES = {
     "similar_users": "Ludzie o podobnym guście",
     "friends": "Znajomi",
     "pagerank": "Personalized PageRank",
+    "cypher": "Znajomi - zapytanie Cypher w Neo4j",
 }
 
 
 # ---------------- stan aplikacji ----------------
 
 if "lib" not in st.session_state:
-    with st.spinner("Wczytuję graf z bazy..."):
-        st.session_state.lib, st.session_state.db_warning = open_library()
+    try:
+        with st.spinner("Wczytuję graf z bazy Neo4j..."):
+            st.session_state.lib = open_library()
+    except DatabaseUnavailable as e:
+        st.title("📚 Biblioteka")
+        st.error(f"**Brak połączenia z bazą danych.**\n\n{e}")
+        if st.button("Spróbuj ponownie"):
+            st.rerun()
+        st.stop()
 lib = st.session_state.lib
 G = lib.G
-NEO4J = lib.backend == "Neo4j"
-if NEO4J:
-    STRATEGY_NAMES["cypher"] = "Znajomi - zapytanie Cypher w Neo4j"
 
 if "msg" in st.session_state:                 # komunikat po akcji (przetrwa st.rerun)
     kind, text = st.session_state.pop("msg")
@@ -64,19 +72,12 @@ with st.sidebar:
     c1.metric("Znajomi", len(neighbors_of_type(G, user, "user")))
     c2.metric("Wypożyczone", len(lib.user_loans(user)))
     st.divider()
-    st.caption(f"Źródło danych: **{lib.backend}**")
-    if st.session_state.db_warning:
-        st.warning(st.session_state.db_warning)
-    if NEO4J:
-        st.caption("Zmiany zapisują się w bazie od razu.")
-    elif st.button("💾 Zapisz zmiany do plików", width="stretch"):
-        lib.save()
-        st.success("Zapisano")
+    st.caption("Baza: **Neo4j** · zmiany zapisują się od razu")
     st.caption(f"Graf: {G.number_of_nodes():,} węzłów, {G.number_of_edges():,} krawędzi")
 
 
-tab_rec, tab_mine, tab_graph, tab_why = st.tabs(
-    ["⭐ Rekomendacje", "📖 Moje książki", "🕸️ Mój graf", "❓ Dlaczego?"])
+tab_rec, tab_mine, tab_graph, tab_why, tab_an = st.tabs(
+    ["⭐ Rekomendacje", "📖 Moje książki", "🕸️ Mój graf", "❓ Dlaczego?", "📊 Analiza"])
 
 
 # ---------------- rekomendacje ----------------
@@ -177,3 +178,131 @@ with tab_why:
                    "guście (wspólna ulubiona książka) oraz przez autora i gatunki. "
                    "Pogrubione = ostatni krok do rekomendacji.")
         st.iframe(explain_html(G, user, bk), height=570)
+
+
+# ---------------- analiza ----------------
+
+def show_query(q):
+    with st.expander("Zapytanie Cypher"):
+        st.code(q.strip(), language="cypher")
+
+
+def section(title, fn):
+    """Każda sekcja osobno: błąd w jednej nie psuje reszty, a jego treść widać na ekranie."""
+    st.header(title)
+    try:
+        fn()
+    except Exception as e:
+        st.error(f"Błąd w tej sekcji: {type(e).__name__}: {e}")
+
+
+def sec_overview():
+    o = an.cypher_df(lib.driver, an.Q_OVERVIEW).iloc[0]
+    cols = st.columns(6)
+    for col, (label, key) in zip(cols, [("Czytelnicy", "uzytkownicy"), ("Książki", "ksiazki"),
+                                        ("Oceny", "oceny"), ("Egzemplarze", "egzemplarze"),
+                                        ("Wypożyczone teraz", "wypozyczone_teraz"),
+                                        ("Rezerwacje", "rezerwacje")]):
+        col.metric(label, f"{int(o[key]):,}".replace(",", " "))
+    st.caption(f"Wypożyczonych jest {100 * o['wypozyczone_teraz'] / o['egzemplarze']:.1f}% egzemplarzy.")
+    show_query(an.Q_OVERVIEW)
+
+
+def sec_reading():
+    c1, c2 = st.columns(2)
+    r = an.cypher_df(lib.driver, an.Q_RATINGS)
+    r["ocena"] = r["ocena"].astype(str)
+    c1.subheader("Rozkład ocen")
+    c1.bar_chart(r, x="ocena", y="liczba", x_label="ocena (gwiazdki)", y_label="liczba ocen", sort=False)
+    g = an.cypher_df(lib.driver, an.Q_GENRES)
+    c2.subheader("Gatunki wg liczby ocen")
+    c2.bar_chart(g.head(15), x="gatunek", y="ocen", horizontal=True, sort="-ocen",
+                 x_label="", y_label="liczba ocen")
+    with st.expander("Wszystkie gatunki ze średnią oceną"):
+        st.dataframe(g, hide_index=True)
+    c1, c2 = st.columns(2)
+    c1.subheader("Najczęściej oceniani autorzy")
+    c1.dataframe(an.cypher_df(lib.driver, an.Q_AUTHORS), hide_index=True)
+    c2.subheader("Najczęściej wypożyczane książki")
+    c2.dataframe(an.cypher_df(lib.driver, an.Q_MOST_BORROWED), hide_index=True)
+    show_query(an.Q_GENRES)
+
+
+def sec_stock():
+    st.caption("Które książki i gatunki warto dokupić? Popyt = osoby z książką na liście "
+               "„chcę przeczytać”, w przeliczeniu na jeden egzemplarz.")
+    d = an.cypher_df(lib.driver, an.Q_GENRE_DEMAND)
+    st.bar_chart(d.head(15), x="gatunek", y="popyt_na_egzemplarz", horizontal=True,
+                 sort="-popyt_na_egzemplarz", x_label="", y_label="chętnych na 1 egzemplarz")
+    with st.expander("Szczegóły wg gatunku (obłożenie, popyt)"):
+        st.dataframe(d, hide_index=True)
+    st.subheader("Książki bez wolnych egzemplarzy")
+    st.dataframe(an.cypher_df(lib.driver, an.Q_SHORTAGES), hide_index=True)
+    show_query(an.Q_SHORTAGES)
+
+
+@st.cache_data(show_spinner="Szukam społeczności czytelników...")
+def cached_communities(_lib):
+    comm, source = an.communities(_lib.driver, _lib.G)
+    return an.community_profiles(_lib.G, comm), source, comm.spolecznosc.nunique()
+
+
+@st.cache_data(show_spinner="Porównuję gusty znajomych...")
+def cached_similarity(_lib):
+    return an.friend_similarity(_lib.G)
+
+
+def sec_social():
+    c1, c2 = st.columns(2)
+    deg = an.cypher_df(lib.driver, an.Q_FRIEND_DEGREE)
+    hist = deg.znajomych.value_counts().sort_index().rename_axis("znajomych").reset_index(name="osob")
+    c1.subheader("Ilu znajomych mają czytelnicy")
+    c1.bar_chart(hist, x="znajomych", y="osob", x_label="liczba znajomych", y_label="liczba osób")
+    c2.subheader("Najbardziej towarzyscy")
+    c2.dataframe(deg.head(8), hide_index=True)
+
+    st.subheader("Czy znajomi mają podobny gust?")
+    sim = cached_similarity(lib)
+    f, r = sim.srednie_podobienstwo
+    st.bar_chart(sim, x="pary", y="srednie_podobienstwo", horizontal=True, sort=False, height=170,
+                 x_label="", y_label="średnie podobieństwo ulubionych książek (Jaccard)")
+    st.caption(f"Znajomi mają średnio **{f / r:.1f}× bardziej podobny gust** niż losowe pary - "
+               "dlatego rekomendacje od znajomych działają.")
+
+    st.subheader("Kluby czytelnicze (wykryte społeczności)")
+    prof, source, n = cached_communities(lib)
+    st.caption(f"Algorytm: {source}. Znaleziono {n} społeczności, poniżej największe. "
+               "„Wyróżnik” = gatunki, które dana grupa lubi wyraźnie bardziej niż ogół (×2 = dwa razy częściej).")
+    st.dataframe(prof, hide_index=True)
+    show_query(an.Q_GDS_PROJECT + "\n" + an.Q_GDS_LOUVAIN)
+
+
+def sec_eval():
+    st.caption("Ukrywamy 20% ulubionych książek 100 losowym czytelnikom i sprawdzamy, ile z nich "
+               "każda strategia „odgadnie” w swoim top 10. Punkt odniesienia: wszystkim te same, "
+               "najpopularniejsze książki.")
+    if st.button("🔄 Przelicz (ok. 2 minuty)"):
+        bar = st.progress(0.0, text="Liczę...")
+        df = evaluate(G, progress=lambda i, n: bar.progress(i / n, text=f"Czytelnik {i}/{n}"))
+        df.to_csv(EVAL_FILE, index=False)
+        bar.empty()
+    if not EVAL_FILE.exists():
+        st.info("Jeszcze nie policzone - kliknij „Przelicz”.")
+        return
+    import pandas as pd
+    df = pd.read_csv(EVAL_FILE)
+    st.bar_chart(df, x="strategia", y="precision@10", horizontal=True, sort="-precision@10",
+                 height=260, x_label="", y_label="precision@10 (więcej = lepiej)")
+    base = df.loc[df.strategia.str.startswith("Popularne"), "precision@10"].iloc[0]
+    best = df.sort_values("precision@10").iloc[-1]
+    st.caption(f"Najlepsza: **{best.strategia}** - {best['precision@10'] / base:.1f}× lepiej "
+               "niż polecanie wszystkim tego samego.")
+    st.dataframe(df, hide_index=True)
+
+
+with tab_an:
+    section("1. Przegląd bazy", sec_overview)
+    section("2. Co czytają ludzie", sec_reading)
+    section("3. Zarządzanie księgozbiorem", sec_stock)
+    section("4. Sieć społeczna", sec_social)
+    section("5. Skuteczność rekomendacji", sec_eval)
